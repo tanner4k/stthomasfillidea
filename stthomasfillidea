@@ -99,7 +99,7 @@ const JS_SCRAPE_HOME = `(() => {
     return JSON.stringify({ ready: false });
   }
   const url = location.href;
-  if (/login\\.microsoftonline\\.com|\\/adfs\\/|\\/signout|\\/login/i.test(url)) {
+  if (/login\\.microsoftonline\\.com|duosecurity\\.com|shibboleth|idp\\.|sso\\.|saml|\\/adfs\\/|\\/signout|\\/login/i.test(url)) {
     return JSON.stringify({ ready: true, authRequired: true, url });
   }
   if (!url.includes('stthomas.campuslabs.com/eval-home')) {
@@ -144,7 +144,7 @@ function buildStepJs(fillOptionalComments, dryRun) {
     return JSON.stringify({ status: 'DOM_LOADING' });
   }
 
-  if (/login\\.microsoftonline\\.com|\\/adfs\\/|\\/signout|\\/login/i.test(url)) {
+  if (/login\\.microsoftonline\\.com|duosecurity\\.com|shibboleth|idp\\.|sso\\.|saml|\\/adfs\\/|\\/signout|\\/login/i.test(url)) {
     return JSON.stringify({ status: 'AUTH_REQUIRED', url });
   }
 

@@ -1,6 +1,6 @@
-﻿<#
+<#
 .SYNOPSIS
-    stthomasfillidea — One-shot University of St. Thomas IDEA Course Evaluation auto-filler for Windows.
+    stthomasfillidea - One-shot University of St. Thomas IDEA Course Evaluation auto-filler for Windows.
 
 .DESCRIPTION
     Zero-dependency Windows PowerShell (5.1 & 7+) script using native .NET ClientWebSocket +
@@ -60,7 +60,7 @@ $JsScrapeHome = @'
     return JSON.stringify({ ready: false });
   }
   const url = location.href;
-  if (/login\.microsoftonline\.com|\/adfs\/|\/signout|\/login/i.test(url)) {
+  if (/login\.microsoftonline\.com|duosecurity\.com|shibboleth|idp\.|sso\.|saml|\/adfs\/|\/signout|\/login/i.test(url)) {
     return JSON.stringify({ ready: true, authRequired: true, url });
   }
   if (!url.includes('stthomas.campuslabs.com/eval-home')) {
@@ -108,7 +108,7 @@ function Get-StepJs {
     return JSON.stringify({ status: 'DOM_LOADING' });
   }
 
-  if (/login\.microsoftonline\.com|\/adfs\/|\/signout|\/login/i.test(url)) {
+  if (/login\.microsoftonline\.com|duosecurity\.com|shibboleth|idp\.|sso\.|saml|\/adfs\/|\/signout|\/login/i.test(url)) {
     return JSON.stringify({ status: 'AUTH_REQUIRED', url });
   }
 
@@ -384,6 +384,19 @@ function Get-StepJs {
 
 $script:CdpWs = $null
 $script:CdpNextId = 1
+$script:CdpRecvBuf = New-Object byte[] 65536
+
+function Wait-TaskInterruptible {
+    param(
+        [Parameter(Mandatory)][System.Threading.Tasks.Task]$Task,
+        [Parameter(Mandatory)][System.Threading.CancellationTokenSource]$Cts
+    )
+    while (-not $Task.Wait(25)) {
+        if ($Cts.IsCancellationRequested) {
+            throw "Operation timed out."
+        }
+    }
+}
 
 function Connect-CdpWebSocket {
     param([string]$WsUrl, [int]$TimeoutMs = 15000)
@@ -391,7 +404,9 @@ function Connect-CdpWebSocket {
     $cts = New-Object System.Threading.CancellationTokenSource($TimeoutMs)
     try {
         $uri = New-Object System.Uri($WsUrl)
-        $ws.ConnectAsync($uri, $cts.Token).GetAwaiter().GetResult() | Out-Null
+        $t = $ws.ConnectAsync($uri, $cts.Token)
+        Wait-TaskInterruptible -Task $t -Cts $cts
+        $t.GetAwaiter().GetResult() | Out-Null
         return $ws
     } catch {
         $ws.Dispose()
@@ -436,20 +451,23 @@ function Send-Cdp {
 
     $cts = New-Object System.Threading.CancellationTokenSource($TimeoutMs)
     try {
-        $script:CdpWs.SendAsync($sendSeg, [System.Net.WebSockets.WebSocketMessageType]::Text, $true, $cts.Token).GetAwaiter().GetResult() | Out-Null
+        $sendTask = $script:CdpWs.SendAsync($sendSeg, [System.Net.WebSockets.WebSocketMessageType]::Text, $true, $cts.Token)
+        Wait-TaskInterruptible -Task $sendTask -Cts $cts
+        $sendTask.GetAwaiter().GetResult() | Out-Null
 
-        $chunkBuf = New-Object byte[] 65536
         while ($true) {
             $ms = New-Object System.IO.MemoryStream
             try {
                 do {
-                    $recvSeg = New-Object 'System.ArraySegment[byte]' -ArgumentList @(,$chunkBuf)
-                    $res = $script:CdpWs.ReceiveAsync($recvSeg, $cts.Token).GetAwaiter().GetResult()
+                    $recvSeg = New-Object 'System.ArraySegment[byte]' -ArgumentList @(,$script:CdpRecvBuf)
+                    $recvTask = $script:CdpWs.ReceiveAsync($recvSeg, $cts.Token)
+                    Wait-TaskInterruptible -Task $recvTask -Cts $cts
+                    $res = $recvTask.GetAwaiter().GetResult()
                     if ($res.MessageType -eq [System.Net.WebSockets.WebSocketMessageType]::Close) {
                         throw "Chrome closed the CDP WebSocket connection."
                     }
                     if ($res.Count -gt 0) {
-                        $ms.Write($chunkBuf, 0, $res.Count)
+                        $ms.Write($script:CdpRecvBuf, 0, $res.Count)
                     }
                 } while (-not $res.EndOfMessage)
 
@@ -551,7 +569,7 @@ function Connect-Browser {
         if ($wsUrl) {
             try {
                 Write-Host "Connecting to running browser (click 'Allow' in browser if prompted)..." -ForegroundColor DarkGray
-                $script:CdpWs = Connect-CdpWebSocket -WsUrl $wsUrl -TimeoutMs 25000
+                $script:CdpWs = Connect-CdpWebSocket -WsUrl $wsUrl -TimeoutMs 60000
                 return @{ launched = $false; mode = "DevToolsActivePort" }
             } catch {}
         }
@@ -641,11 +659,12 @@ function Find-OrOpenHomeTarget {
 }
 
 function Reload-AndScrapeHome {
-    param([string]$SessionId, [bool]$DoReload, [bool]$WaitForLogin, [int]$TimeoutSec = 20)
+    param([string]$TargetId, [string]$SessionId, [bool]$DoReload, [bool]$WaitForLogin, [int]$TimeoutSec = 20)
 
+    $curSession = $SessionId
     if ($DoReload) {
-        try { Invoke-CdpEval -SessionId $SessionId -Expression "document._stfOld = true;" | Out-Null } catch {}
-        Send-Cdp -Method "Page.reload" -SessionId $SessionId | Out-Null
+        try { Invoke-CdpEval -SessionId $curSession -Expression "document._stfOld = true;" | Out-Null } catch {}
+        Send-Cdp -Method "Page.reload" -SessionId $curSession | Out-Null
         Start-Sleep -Milliseconds 80
     }
 
@@ -655,22 +674,30 @@ function Reload-AndScrapeHome {
 
     while ([DateTime]::UtcNow -lt $deadline) {
         try {
-            $raw = Invoke-CdpEval -SessionId $SessionId -Expression $JsScrapeHome
+            $raw = Invoke-CdpEval -SessionId $curSession -Expression $JsScrapeHome
             if (-not [string]::IsNullOrWhiteSpace($raw)) {
                 $data = $raw | ConvertFrom-Json
                 if ($data.ready) {
-                    if ($data.authRequired -and $WaitForLogin) {
+                    if (($data.authRequired -or $data.wrongPage) -and $WaitForLogin) {
                         if (-not $notifiedLogin) {
                             Write-Host "Waiting for St. Thomas sign-in in the browser window..." -ForegroundColor Yellow
                             $notifiedLogin = $true
                         }
-                        Start-Sleep -Milliseconds 400
+                        Start-Sleep -Milliseconds 300
                         continue
                     }
-                    return $data
+                    return @{ data = $data; sessionId = $curSession }
                 }
             }
-        } catch {}
+        } catch {
+            # Re-attach if a cross-origin SSO/Duo redirect swapped the CDP session
+            if ($TargetId) {
+                try {
+                    $reatt = Send-Cdp -Method "Target.attachToTarget" -Params @{ targetId = $TargetId; flatten = $true } -TimeoutMs 2000
+                    $curSession = $reatt.sessionId
+                } catch {}
+            }
+        }
         Start-Sleep -Milliseconds 50
     }
     throw "Timed out waiting for eval-home to load."
@@ -885,7 +912,9 @@ $exitCode = 0
 try {
     $conn = Connect-Browser -ExplicitPort $Port
     $homeTarget = Find-OrOpenHomeTarget
-    $homeData = Reload-AndScrapeHome -SessionId $homeTarget.sessionId -DoReload (-not $homeTarget.created) -WaitForLogin $conn.launched
+    $homeScrape = Reload-AndScrapeHome -TargetId $homeTarget.targetId -SessionId $homeTarget.sessionId -DoReload (-not $homeTarget.created) -WaitForLogin $conn.launched
+    $homeTarget.sessionId = $homeScrape.sessionId
+    $homeData = $homeScrape.data
 
     if ($homeData.authRequired -or $homeData.wrongPage) {
         Write-Host "Sign-in required: browser landed on $($homeData.url)" -ForegroundColor Yellow
@@ -934,7 +963,7 @@ try {
             }
 
             if (-not $DryRun) {
-                try { Reload-AndScrapeHome -SessionId $homeTarget.sessionId -DoReload $true -WaitForLogin $false -TimeoutSec 15 | Out-Null } catch {}
+                try { Reload-AndScrapeHome -TargetId $homeTarget.targetId -SessionId $homeTarget.sessionId -DoReload $true -WaitForLogin $false -TimeoutSec 15 | Out-Null } catch {}
             }
 
             $elapsed = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
