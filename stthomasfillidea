@@ -1,0 +1,783 @@
+#!/usr/bin/env -S osascript -l JavaScript
+/**
+ * stthomasfillidea — One-shot University of St. Thomas IDEA Course Evaluation auto-filler.
+ *
+ * Single-process JXA engine driving Google Chrome ("Allow JavaScript from Apple Events")
+ * with zero subprocess overhead, vectorized tab lookup, DOM-readyState fast polling
+ * (no waiting on third-party fonts/analytics), and parallel background worker tabs.
+ */
+
+ObjC.import('Foundation');
+ObjC.import('stdlib');
+ObjC.import('unistd');
+
+const EVAL_HOME_URL = 'https://stthomas.campuslabs.com/eval-home/';
+const EVAL_HOME_PREFIX = 'https://stthomas.campuslabs.com/eval-home';
+
+// ANSI colors (auto-disabled when stdout is not a TTY)
+const IS_TTY = $.isatty(1) === 1;
+const C_RESET = IS_TTY ? '\x1b[0m' : '';
+const C_BOLD = IS_TTY ? '\x1b[1m' : '';
+const C_DIM = IS_TTY ? '\x1b[2m' : '';
+const C_GREEN = IS_TTY ? '\x1b[32m' : '';
+const C_YELLOW = IS_TTY ? '\x1b[33m' : '';
+const C_RED = IS_TTY ? '\x1b[31m' : '';
+const C_CYAN = IS_TTY ? '\x1b[36m' : '';
+
+const STDOUT = $.NSFileHandle.fileHandleWithStandardOutput;
+const STDERR = $.NSFileHandle.fileHandleWithStandardError;
+
+function writeOut(s) {
+  STDOUT.writeData($(s + '\n').dataUsingEncoding($.NSUTF8StringEncoding));
+}
+
+function writeErr(s) {
+  STDERR.writeData($(s + '\n').dataUsingEncoding($.NSUTF8StringEncoding));
+}
+
+function sleepSec(sec) {
+  $.NSThread.sleepForTimeInterval(sec);
+}
+
+function isAppleEventsJsDisabled(err) {
+  const msg = String(err || '');
+  return (
+    msg.includes('Allow JavaScript from Apple Events') ||
+    msg.includes('Executing JavaScript through AppleScript is turned off')
+  );
+}
+
+function printHelp() {
+  writeOut(
+    [
+      'usage: stthomasfillidea [-h] [--all] [--no-comments] [--sequential] [--dry-run]',
+      '',
+      'Auto-fill and complete University of St. Thomas IDEA course evaluations in',
+      'Google Chrome with highest ratings (all 5s) and brief generic comments.',
+      '',
+      'options:',
+      '  -h, --help         Show this help message and exit',
+      '  --all, --edit      Also include evaluations under Submitted (Edit Evaluation)',
+      '  --no-comments      Leave optional comment textareas blank (still fills required)',
+      '  --sequential       Process one course evaluation at a time instead of parallel',
+      '  --dry-run, --test  Verify page-0 fill logic in Chrome without saving/submitting',
+    ].join('\n')
+  );
+}
+
+function parseArgs(argv) {
+  const opts = {
+    includeSubmitted: false,
+    fillComments: true,
+    parallel: true,
+    dryRun: false,
+    help: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = String(argv[i]);
+    if (a === '-h' || a === '--help') {
+      opts.help = true;
+    } else if (a === '--all' || a === '--edit') {
+      opts.includeSubmitted = true;
+    } else if (a === '--no-comments') {
+      opts.fillComments = false;
+    } else if (a === '--sequential') {
+      opts.parallel = false;
+    } else if (a === '--dry-run' || a === '--test') {
+      opts.dryRun = true;
+    } else {
+      writeErr(`${C_RED}Unknown option:${C_RESET} ${a}`);
+      printHelp();
+      $.exit(2);
+    }
+  }
+  return opts;
+}
+
+const JS_SCRAPE_HOME = `(() => {
+  if (document._stfOld || document.readyState === 'loading') {
+    return JSON.stringify({ ready: false });
+  }
+  const url = location.href;
+  if (/login\\.microsoftonline\\.com|\\/adfs\\/|\\/signout|\\/login/i.test(url)) {
+    return JSON.stringify({ ready: true, authRequired: true, url });
+  }
+  if (!url.includes('stthomas.campuslabs.com/eval-home')) {
+    return JSON.stringify({ ready: true, wrongPage: true, url });
+  }
+  if (!document.getElementById('evaluation-listing')) {
+    return JSON.stringify({ ready: false, url });
+  }
+  const grab = (panelSel, panelName) => {
+    const rows = Array.from(document.querySelectorAll(panelSel + ' tbody tr'));
+    const out = [];
+    for (const tr of rows) {
+      const a = tr.querySelector('a.evaluation-link');
+      if (!a || !a.href) continue;
+      const num = tr.querySelector('.evaluation-coursenumber')?.innerText.trim().replace(/\\s+/g, ' ') || '';
+      const title = tr.querySelector('.evaluation-coursetitle')?.innerText.trim().replace(/\\s+/g, ' ') || '';
+      const faculty = tr.querySelector('.evaluation-faculty')?.innerText.trim().replace(/\\s+/g, ' ') || '';
+      const status = a.innerText.trim().replace(/\\s+/g, ' ');
+      out.push({ panel: panelName, num, title, faculty, status, href: a.href });
+    }
+    return out;
+  };
+  return JSON.stringify({
+    ready: true,
+    url,
+    current: grab('#panel-0', 'current'),
+    submitted: grab('#panel-1', 'submitted'),
+  });
+})();`;
+
+function buildStepJs(fillOptionalComments, dryRun) {
+  return `(() => {
+  if (document.readyState === 'loading') {
+    return JSON.stringify({ status: 'DOM_LOADING' });
+  }
+
+  const FILL_OPTIONAL_COMMENTS = ${fillOptionalComments ? 'true' : 'false'};
+  const DRY_RUN = ${dryRun ? 'true' : 'false'};
+  const url = location.href;
+
+  if (!url || url === 'about:blank' || url.includes('StartEvaluation')) {
+    return JSON.stringify({ status: 'DOM_LOADING' });
+  }
+
+  if (/login\\.microsoftonline\\.com|\\/adfs\\/|\\/signout|\\/login/i.test(url)) {
+    return JSON.stringify({ status: 'AUTH_REQUIRED', url });
+  }
+
+  // Completion page detection
+  const isComplete =
+    url.includes('/eval/Completion') ||
+    !!document.querySelector('form#evaluationForm[action*="CompleteEvaluation"]') ||
+    Array.from(document.querySelectorAll('h2')).some(h => /survey complete/i.test(h.innerText));
+  if (isComplete) {
+    return JSON.stringify({ status: 'COMPLETE', url });
+  }
+
+  // Returned to eval-home
+  if (url.includes('/eval-home') && !url.includes('StartEvaluation')) {
+    return JSON.stringify({ status: 'AT_HOME', url });
+  }
+
+  const form = document.getElementById('postForm') || document.querySelector('form');
+  if (!form) {
+    return JSON.stringify({ status: 'NO_FORM', url, readyState: document.readyState });
+  }
+  // Ignore hidden-only auto-submit redirect forms (e.g. token handoff / SSO bridge)
+  if (!document.getElementById('postForm') && !form.querySelector('input[type="radio"], input[type="checkbox"], select, textarea, button')) {
+    return JSON.stringify({ status: 'DOM_LOADING' });
+  }
+
+  // Guard against double-clicking while navigation is already in flight
+  const isSubmitting =
+    !!form._submitted ||
+    Array.from(form.querySelectorAll('.dummy-button')).some(b => b.style.display === 'inline');
+  if (!DRY_RUN && isSubmitting) {
+    return JSON.stringify({ status: 'WAITING_NAV' });
+  }
+
+  const curPage = form.querySelector('input[name="CurrentPage"]')?.value ?? '';
+  const pageId = form.querySelector('input[name="PageId"]')?.value ?? '';
+  const sig = url + '|' + curPage + '|' + pageId;
+
+  const errEl = document.getElementById('error-summary');
+  const prevErr = errEl ? errEl.innerText.trim() : '';
+
+  const GENERIC_COMMENTS = [
+    'Great class overall and a helpful instructor.',
+    'Good course, everything was clear and well organized.',
+    'Enjoyed the class and learned a lot.',
+    'Well-structured course with clear expectations.',
+    'Solid class overall, no complaints.',
+    'Very good course and great teaching.',
+    'Clear explanations and a well-run class overall.',
+    'Great experience in this course.'
+  ];
+
+  const NA_RE = /^(n\\/?a|not applicable|does not apply|no opinion|no basis|unable to (judge|evaluate|rate)|cannot (judge|evaluate)|prefer not to|do not know|don'?t know|unsure|none of the above|other\\b)/i;
+  const HIGH_RE = /^(5\\b|strongly agree|almost always|exceptional|definitely true|excellent|very (high|good|effective|satisfied|well|much)|always\\b|yes\\b)/i;
+  const LOW_RE = /^(1\\b|strongly disagree|hardly ever|no apparent|definitely false|very poor|poor\\b|very (low|dissatisfied|little)|not at all|never\\b|no\\b)/i;
+  const NEUTRAL_QUESTION_RE = /\\b(amount of coursework|amount of reading|amount of work|course ?workload|workload)\\b/i;
+  const NEUTRAL_OPTION_RE = /^(about average|average|neutral|in between|moderate|neither|appropriate|just right)/i;
+
+  const getQuestionText = (el, scope) => {
+    if (scope) {
+      const legend = scope.querySelector('legend');
+      if (legend) return legend.innerText.trim().replace(/\\s+/g, ' ');
+      if (scope.tagName === 'TR') {
+        const firstCell = scope.querySelector('th, td');
+        if (firstCell) return firstCell.innerText.trim().replace(/\\s+/g, ' ');
+      }
+    }
+    if (el && el.id) {
+      const l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+      if (l) return l.innerText.trim().replace(/\\s+/g, ' ');
+    }
+    const item = el?.closest?.('.form-item');
+    if (item) {
+      const hdr = item.querySelector('legend, label, .question__text');
+      if (hdr) return hdr.innerText.trim().replace(/\\s+/g, ' ');
+    }
+    return (el?.getAttribute?.('aria-label') || '').trim().replace(/\\s+/g, ' ');
+  };
+
+  const getLabel = (inp, scope) => {
+    if (inp.id) {
+      const l = (scope || document).querySelector('label[for="' + CSS.escape(inp.id) + '"]');
+      if (l) return l.innerText.trim().replace(/\\s+/g, ' ');
+    }
+    const wrap = inp.closest('label');
+    if (wrap) return wrap.innerText.trim().replace(/\\s+/g, ' ');
+    const ariaLbl = inp.getAttribute('aria-label');
+    if (ariaLbl) return ariaLbl.trim().replace(/\\s+/g, ' ');
+    const labelledBy = inp.getAttribute('aria-labelledby');
+    if (labelledBy) {
+      const parts = labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.innerText.trim()).filter(Boolean);
+      if (parts.length) return parts.join(' ').replace(/\\s+/g, ' ');
+    }
+    // Matrix / Question Group table column-header fallback
+    const td = inp.closest('td');
+    if (td) {
+      const table = td.closest('table');
+      const headerRow = table?.querySelector('thead tr');
+      if (headerRow && headerRow.children[td.cellIndex]) {
+        const hdr = headerRow.children[td.cellIndex].innerText.trim().replace(/\\s+/g, ' ');
+        if (hdr) return hdr;
+      }
+    }
+    return (inp.value || '').trim();
+  };
+
+  const pickOption = (items, questionText) => {
+    if (!items.length) return null;
+    const valid = items.filter(it => !NA_RE.test(it.label));
+    const pool = valid.length ? valid : items;
+    if (questionText && NEUTRAL_QUESTION_RE.test(questionText)) {
+      const exactNeutral = pool.find(it => NEUTRAL_OPTION_RE.test(it.label));
+      if (exactNeutral) return exactNeutral;
+      return pool[Math.floor((pool.length - 1) / 2)];
+    }
+    if (pool.length >= 2) {
+      const firstLbl = pool[0].label;
+      const lastLbl = pool[pool.length - 1].label;
+      if (HIGH_RE.test(firstLbl) && LOW_RE.test(lastLbl)) {
+        return pool[0];
+      }
+    }
+    return pool[pool.length - 1];
+  };
+
+  const pickComment = () => GENERIC_COMMENTS[Math.floor(Math.random() * GENERIC_COMMENTS.length)];
+
+  let radiosFilled = 0;
+  let checkboxesFilled = 0;
+  let selectsFilled = 0;
+  let textsFilled = 0;
+  const selectedLabels = [];
+
+  // 1. Single-select radio groups (standard fieldsets + matrix Question Groups)
+  const radioGroups = new Map();
+  for (const r of form.querySelectorAll('input[type="radio"]:not(:disabled)')) {
+    if (!r.name) continue;
+    if (!radioGroups.has(r.name)) radioGroups.set(r.name, []);
+    radioGroups.get(r.name).push(r);
+  }
+  for (const [, radios] of radioGroups.entries()) {
+    const scope = radios[0].closest('fieldset') || radios[0].closest('tr') || form;
+    const qText = getQuestionText(radios[0], scope);
+    const items = radios.map(r => ({ el: r, label: getLabel(r, scope) }));
+    const chosen = pickOption(items, qText);
+    if (chosen) {
+      chosen.el.click();
+      if (!chosen.el.checked) {
+        chosen.el.checked = true;
+        chosen.el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      radiosFilled++;
+      selectedLabels.push(chosen.label);
+    }
+  }
+
+  // 2. Required multi-select checkbox fieldsets (leave optional checklists untouched)
+  for (const fs of form.querySelectorAll('fieldset')) {
+    const boxes = Array.from(fs.querySelectorAll('input[type="checkbox"]:not(:disabled)'));
+    if (!boxes.length) continue;
+    const isReq = fs.getAttribute('aria-required') === 'true' || boxes.some(b => b.required);
+    if (!isReq) continue;
+    if (boxes.some(b => b.checked)) continue;
+    const qText = getQuestionText(boxes[0], fs);
+    const items = boxes.map(b => ({ el: b, label: getLabel(b, fs) }));
+    const chosen = pickOption(items, qText);
+    if (chosen) {
+      chosen.el.click();
+      if (!chosen.el.checked) {
+        chosen.el.checked = true;
+        chosen.el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      checkboxesFilled++;
+    }
+  }
+
+  // 3. Dropdown selects
+  for (const sel of form.querySelectorAll('select:not(:disabled)')) {
+    const opts = Array.from(sel.options).filter(o => !o.disabled && o.value !== '' && !/^(select|choose|--)/i.test(o.text.trim()));
+    if (!opts.length) continue;
+    const qText = getQuestionText(sel, sel.closest('fieldset'));
+    const items = opts.map(o => ({ el: o, label: o.text.trim() }));
+    const chosen = pickOption(items, qText);
+    if (chosen) {
+      sel.value = chosen.el.value;
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      selectsFilled++;
+    }
+  }
+
+  // 4. Textareas & required non-addon text/number inputs
+  for (const ta of form.querySelectorAll('textarea:not(:disabled)')) {
+    const isReq = ta.required || ta.getAttribute('aria-required') === 'true' || !!ta.closest('[aria-required="true"]');
+    if (!FILL_OPTIONAL_COMMENTS && !isReq) continue;
+    let txt = pickComment();
+    if (ta.maxLength && ta.maxLength > 0 && txt.length > ta.maxLength) {
+      txt = txt.slice(0, ta.maxLength);
+    }
+    ta.value = txt;
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    ta.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+    ta.dispatchEvent(new Event('change', { bubbles: true }));
+    textsFilled++;
+  }
+  for (const inp of form.querySelectorAll('input[type="text"]:not(:disabled), input[type="number"]:not(:disabled)')) {
+    if (inp.classList.contains('form-item__input_addon')) continue;
+    const isReq = inp.required || inp.getAttribute('aria-required') === 'true' || !!inp.closest('[aria-required="true"]');
+    if (!isReq) continue;
+    inp.value = inp.type === 'number' ? (inp.max || '5') : pickComment();
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    inp.dispatchEvent(new Event('change', { bubbles: true }));
+    textsFilled++;
+  }
+
+  // Verify every radio group is checked
+  let uncheckedGroups = 0;
+  for (const [, radios] of radioGroups.entries()) {
+    if (!radios.some(r => r.checked)) uncheckedGroups++;
+  }
+
+  // Find active forward button (Save and Continue / Submit)
+  const btns = Array.from(form.querySelectorAll('button, input[type="submit"]')).filter(b => {
+    if (b.disabled || b.classList.contains('dummy-button')) return false;
+    if (window.getComputedStyle(b).display === 'none') return false;
+    const val = (b.value || '').toLowerCase();
+    if (val === 'previous' || val === 'exit' || val === 'back' || val === 'cancel') return false;
+    return true;
+  });
+  const nextBtn =
+    btns.find(b => ['next', 'submit', 'finish', 'complete'].includes((b.value || '').toLowerCase())) ||
+    btns.find(b => b.classList.contains('btn-primary')) ||
+    btns.find(b => /^(save and continue|continue|next|submit|finish)/i.test((b.innerText || b.value || '').trim()));
+
+  if (DRY_RUN) {
+    // Reset DOM cleanly with zero POSTs
+    for (const r of form.querySelectorAll('input[type="radio"]:checked, input[type="checkbox"]:checked')) {
+      r.checked = false;
+    }
+    for (const ta of form.querySelectorAll('textarea')) {
+      ta.value = '';
+    }
+    return JSON.stringify({
+      status: 'DRY_RUN_OK',
+      sig,
+      curPage,
+      radiosFilled,
+      radioGroupCount: radioGroups.size,
+      uncheckedGroups,
+      checkboxesFilled,
+      selectsFilled,
+      textsFilled,
+      sampleLabels: Array.from(new Set(selectedLabels)).slice(0, 5),
+      nextButtonText: nextBtn ? (nextBtn.innerText || nextBtn.value || '').trim() : null,
+    });
+  }
+
+  if (!nextBtn) {
+    return JSON.stringify({ status: 'NO_NEXT_BTN', sig, curPage });
+  }
+
+  form._submitted = true;
+  nextBtn.click();
+
+  return JSON.stringify({
+    status: 'ADVANCED',
+    sig,
+    curPage,
+    radiosFilled,
+    radioGroupCount: radioGroups.size,
+    uncheckedGroups,
+    checkboxesFilled,
+    selectsFilled,
+    textsFilled,
+    prevErr: prevErr ? prevErr.slice(0, 200) : '',
+    nextButtonText: (nextBtn.innerText || nextBtn.value || '').trim(),
+  });
+})();`;
+}
+
+function findOrOpenHomeTab(chrome) {
+  if (chrome.windows.length === 0) {
+    chrome.Window().make();
+  }
+
+  // Fast path: check active tab of front window first (1 IPC call)
+  const fw = chrome.windows[0];
+  const actTab = fw.activeTab();
+  if (String(actTab.url() || '').startsWith(EVAL_HOME_PREFIX)) {
+    return { win: fw, tab: actTab, tabId: actTab.id(), created: false };
+  }
+
+  // Vectorized lookup across all windows/tabs in a single Apple Event
+  const allUrls = chrome.windows.tabs.url();
+  const allIds = chrome.windows.tabs.id();
+  for (let wIdx = 0; wIdx < allUrls.length; wIdx++) {
+    const urls = allUrls[wIdx];
+    for (let tIdx = 0; tIdx < urls.length; tIdx++) {
+      if (String(urls[tIdx] || '').startsWith(EVAL_HOME_PREFIX)) {
+        const w = chrome.windows[wIdx];
+        const tid = allIds[wIdx][tIdx];
+        return { win: w, tab: w.tabs.whose({ id: tid })[0], tabId: tid, created: false };
+      }
+    }
+  }
+
+  // Not open yet: open in front window
+  const nt = chrome.Tab({ url: EVAL_HOME_URL });
+  fw.tabs.push(nt);
+  return { win: fw, tab: nt, tabId: nt.id(), created: true };
+}
+
+function reloadAndScrapeHome(tab, doReload, timeoutSec) {
+  if (doReload) {
+    try {
+      tab.execute({ javascript: 'document._stfOld = true;' });
+    } catch (err) {
+      if (isAppleEventsJsDisabled(err)) throw err;
+    }
+    tab.reload();
+    sleepSec(0.08);
+  }
+  const deadline = Date.now() + timeoutSec * 1000;
+  while (Date.now() < deadline) {
+    try {
+      const raw = tab.execute({ javascript: JS_SCRAPE_HOME });
+      if (raw) {
+        const data = JSON.parse(raw);
+        if (data.ready) return data;
+      }
+    } catch (err) {
+      if (isAppleEventsJsDisabled(err)) throw err;
+    }
+    sleepSec(0.05);
+  }
+  throw new Error('Timed out waiting for eval-home to load in Chrome.');
+}
+
+function restoreHomeTabFocus(win, homeTabId) {
+  try {
+    const ids = win.tabs.id();
+    for (let i = 0; i < ids.length; i++) {
+      if (ids[i] === homeTabId) {
+        win.activeTabIndex = i + 1; // 1-based in Chrome AppleScript
+        return;
+      }
+    }
+  } catch (_) {}
+}
+
+function closeWorkerTabs(win, tabIds) {
+  for (let i = 0; i < tabIds.length; i++) {
+    try {
+      const matches = win.tabs.whose({ id: tabIds[i] });
+      if (matches.length > 0) matches[0].close();
+    } catch (_) {}
+  }
+}
+
+function formatCourse(c) {
+  if (c.num && c.title) return `${c.num} — ${c.title}`;
+  return c.title || c.num || c.href || 'Course';
+}
+
+function processCourses(chrome, win, homeTabId, courses, opts) {
+  const stepJs = buildStepJs(opts.fillComments, opts.dryRun);
+  const succeeded = [];
+  const failed = [];
+  const batches = opts.parallel ? [courses] : courses.map(c => [c]);
+
+  for (let b = 0; b < batches.length; b++) {
+    const batch = batches[b];
+    const workers = [];
+    const openedIds = [];
+
+    try {
+      const startMs = Date.now();
+      for (let i = 0; i < batch.length; i++) {
+        const nt = chrome.Tab({ url: batch[i].href });
+        win.tabs.push(nt);
+        const tid = nt.id();
+        openedIds.push(tid);
+        workers.push({
+          course: batch[i],
+          tabId: tid,
+          tabRef: win.tabs.whose({ id: tid })[0],
+          pagesDone: 0,
+          radios: 0,
+          texts: 0,
+          lastProgress: startMs,
+          sameSigErrors: 0,
+          done: false,
+          ok: false,
+          error: '',
+        });
+      }
+      restoreHomeTabFocus(win, homeTabId);
+
+      const deadline = Date.now() + Math.max(60, 25 * batch.length) * 1000;
+      while (Date.now() < deadline) {
+        let activeCount = 0;
+        const now = Date.now();
+
+        for (let i = 0; i < workers.length; i++) {
+          const st = workers[i];
+          if (st.done) continue;
+          activeCount++;
+
+          let raw = '';
+          try {
+            raw = st.tabRef.execute({ javascript: stepJs });
+          } catch (err) {
+            if (isAppleEventsJsDisabled(err)) throw err;
+            // Transient navigation error while Chrome swaps documents
+            if (now - st.lastProgress > 20000) {
+              st.done = true;
+              st.error = String(err);
+              closeWorkerTabs(win, [st.tabId]);
+            }
+            continue;
+          }
+
+          if (!raw) continue;
+          let data;
+          try {
+            data = JSON.parse(raw);
+          } catch (_) {
+            continue;
+          }
+
+          const status = data.status || 'UNKNOWN';
+          const label = formatCourse(st.course);
+
+          if (status === 'DOM_LOADING' || status === 'WAITING_NAV') {
+            if (now - st.lastProgress > 20000) {
+              st.done = true;
+              st.error = status === 'DOM_LOADING' ? 'Timed out waiting for page load' : 'Stuck waiting for page navigation';
+              closeWorkerTabs(win, [st.tabId]);
+            }
+            continue;
+          }
+
+          if (status === 'DRY_RUN_OK') {
+            st.done = true;
+            const unchecked = data.uncheckedGroups || 0;
+            const hasInputs = (data.radioGroupCount || 0) > 0 || (data.textsFilled || 0) > 0;
+            const hasNext = !!data.nextButtonText;
+            st.ok = unchecked === 0 && hasInputs && hasNext;
+            if (!st.ok) {
+              st.error = `Dry-run check failed (unchecked=${unchecked}, radios=${data.radioGroupCount || 0}, next=${data.nextButtonText || 'none'})`;
+            }
+            closeWorkerTabs(win, [st.tabId]);
+            const samples = (data.sampleLabels || []).join(', ');
+            const nxt = data.nextButtonText || 'none';
+            if (st.ok) {
+              writeOut(
+                `  ${C_GREEN}✓${C_RESET} ${C_BOLD}${label}${C_RESET} ` +
+                  `${C_DIM}[dry-run page ${data.curPage}: ${data.radiosFilled}/${data.radioGroupCount} radios -> '${samples}', unchecked=${unchecked}, next='${nxt}', reset clean]${C_RESET}`
+              );
+            }
+          } else if (status === 'COMPLETE' || status === 'AT_HOME') {
+            st.done = true;
+            st.ok = true;
+            closeWorkerTabs(win, [st.tabId]);
+            const commentPart = st.texts ? `, ${st.texts} comment` : '';
+            writeOut(
+              `  ${C_GREEN}✓${C_RESET} ${C_BOLD}${label}${C_RESET} ` +
+                `${C_DIM}(${st.pagesDone} pages, ${st.radios} ratings${commentPart})${C_RESET}`
+            );
+          } else if (status === 'ADVANCED') {
+            if (data.prevErr) {
+              st.sameSigErrors++;
+              if (st.sameSigErrors >= 2) {
+                st.done = true;
+                st.error = `Validation error on page ${data.curPage}: ${data.prevErr}`;
+                closeWorkerTabs(win, [st.tabId]);
+                continue;
+              }
+            } else {
+              st.sameSigErrors = 0;
+            }
+            st.pagesDone++;
+            st.radios += Number(data.radiosFilled || 0);
+            st.texts += Number(data.textsFilled || 0);
+            st.lastProgress = now;
+            if (st.pagesDone > 30) {
+              st.done = true;
+              st.error = 'Exceeded 30-page safety limit';
+              closeWorkerTabs(win, [st.tabId]);
+            }
+          } else if (status === 'AUTH_REQUIRED') {
+            st.done = true;
+            st.error = 'Session expired / sign-in required';
+            closeWorkerTabs(win, [st.tabId]);
+          } else if (status === 'NO_FORM') {
+            if (now - st.lastProgress > 10000) {
+              st.done = true;
+              st.error = `No form found on ${data.url || ''}`;
+              closeWorkerTabs(win, [st.tabId]);
+            }
+          } else {
+            st.done = true;
+            st.error = `Unexpected state (${status})`;
+            closeWorkerTabs(win, [st.tabId]);
+          }
+        }
+
+        if (activeCount === 0) break;
+        sleepSec(0.05);
+      }
+
+      for (let i = 0; i < workers.length; i++) {
+        if (!workers[i].done) {
+          workers[i].done = true;
+          workers[i].error = 'Global timeout reached';
+        }
+      }
+    } finally {
+      closeWorkerTabs(win, openedIds);
+      restoreHomeTabFocus(win, homeTabId);
+    }
+
+    for (let i = 0; i < workers.length; i++) {
+      const st = workers[i];
+      if (st.ok) {
+        succeeded.push(st.course);
+      } else {
+        const reason = st.error || 'Unknown error';
+        writeOut(`  ${C_RED}✗${C_RESET} ${C_BOLD}${formatCourse(st.course)}${C_RESET} ${C_RED}(${reason})${C_RESET}`);
+        failed.push({ course: st.course, reason });
+      }
+    }
+  }
+
+  return { succeeded, failed };
+}
+
+function run(argv) {
+  const opts = parseArgs(argv || []);
+  if (opts.help) {
+    printHelp();
+    $.exit(0);
+  }
+
+  const t0 = Date.now();
+  const chrome = Application('Google Chrome');
+  if (!chrome.running()) {
+    writeErr(`${C_RED}Error:${C_RESET} Google Chrome is not running. Open Chrome and sign in to ${EVAL_HOME_URL} first.`);
+    $.exit(1);
+  }
+
+  let home;
+  let homeData;
+  try {
+    home = findOrOpenHomeTab(chrome);
+    homeData = reloadAndScrapeHome(home.tab, !home.created, 20);
+  } catch (err) {
+    if (isAppleEventsJsDisabled(err)) {
+      writeErr(
+        `${C_RED}Error:${C_RESET} Chrome has AppleScript JavaScript disabled.\n` +
+          'Enable it in Chrome: View -> Developer -> Allow JavaScript from Apple Events'
+      );
+    } else {
+      writeErr(`${C_RED}Error:${C_RESET} ${err}`);
+    }
+    $.exit(1);
+  }
+
+  if (homeData.authRequired || homeData.wrongPage) {
+    writeErr(
+      `${C_YELLOW}Sign-in required:${C_RESET} Chrome landed on ${homeData.url}\n` +
+        `Please sign in to ${EVAL_HOME_URL} in Chrome, then re-run stthomasfillidea.`
+    );
+    $.exit(1);
+  }
+
+  const currentCourses = homeData.current || [];
+  const submittedCourses = homeData.submitted || [];
+  const targets = currentCourses.slice();
+  if (opts.includeSubmitted) {
+    const seen = new Set(targets.map(c => c.href));
+    for (let i = 0; i < submittedCourses.length; i++) {
+      if (!seen.has(submittedCourses[i].href)) {
+        targets.push(submittedCourses[i]);
+        seen.add(submittedCourses[i].href);
+      }
+    }
+  }
+
+  if (targets.length === 0) {
+    writeOut(`${C_GREEN}No pending course evaluations found in Current.${C_RESET}`);
+    if (submittedCourses.length > 0 && !opts.includeSubmitted) {
+      writeOut(
+        `${C_DIM}(${submittedCourses.length} evaluation(s) are under Submitted/Edit. ` +
+          `Run 'stthomasfillidea --all' to refill them too.)${C_RESET}`
+      );
+    }
+    $.exit(0);
+  }
+
+  const modeStr = opts.dryRun ? 'DRY RUN (no save/submit)' : opts.parallel ? 'parallel' : 'sequential';
+  writeOut(`${C_CYAN}${C_BOLD}stthomasfillidea${C_RESET} — ${targets.length} course evaluation(s) [${modeStr}]`);
+
+  let { succeeded, failed } = processCourses(chrome, home.win, home.tabId, targets, opts);
+
+  // Automatic sequential fallback if parallel mode hit any transient failure
+  if (failed.length > 0 && opts.parallel && !opts.dryRun) {
+    writeOut(`${C_YELLOW}Retrying ${failed.length} failed evaluation(s) sequentially...${C_RESET}`);
+    const retryCourses = failed.map(f => f.course);
+    const retryRes = processCourses(chrome, home.win, home.tabId, retryCourses, Object.assign({}, opts, { parallel: false }));
+    succeeded = succeeded.concat(retryRes.succeeded);
+    failed = retryRes.failed;
+  }
+
+  // Refresh eval-home after a live run so updated counts are immediately visible
+  if (!opts.dryRun) {
+    try {
+      reloadAndScrapeHome(home.tab, true, 15);
+    } catch (_) {}
+  }
+
+  const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
+  if (failed.length === 0) {
+    const verb = opts.dryRun ? 'Verified' : 'Completed';
+    writeOut(`${C_GREEN}${C_BOLD}${verb} ${succeeded.length}/${targets.length} evaluation(s) in ${elapsed}s.${C_RESET}`);
+    if (submittedCourses.length > 0 && !opts.includeSubmitted && !opts.dryRun) {
+      writeOut(
+        `${C_DIM}Note: ${submittedCourses.length} evaluation(s) were already under Submitted (Edit Evaluation). ` +
+          `Run 'stthomasfillidea --all' to refill those as well.${C_RESET}`
+      );
+    }
+    $.exit(0);
+  }
+
+  writeErr(`${C_YELLOW}Finished in ${elapsed}s: ${succeeded.length} succeeded, ${failed.length} failed.${C_RESET}`);
+  $.exit(1);
+}
